@@ -102,6 +102,8 @@
     "docs/configuration.md",
     "docs/configuration.zh-CN.md",
     "dist",
+    "runtime/win32-x64/sqlite",
+    "runtime/win32-x64/node",
     "dsh.bundle.patch.yml",
     "hermes-plugin",
     "paper/*.md",

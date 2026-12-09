@@ -41,9 +41,11 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { pathToFileURL } from "node:url";
 import { rmrf } from "./tmp-rm.ts";
 import {
     clearSelfDownloadedEngineForTests,
+    clearBundledSqliteEngine,
     openSqliteDatabase,
     registerSelfDownloadedBetterSqlite3,
     setPreferredSqliteEngineForTests,
@@ -52,11 +54,13 @@ import {
 } from "../src/storage/driver.ts";
 import {
     BOOTSTRAP_TIMEOUT_MS,
+    bundledSqlitePackageRoot,
     ensureSqliteEngine,
     extractPrebuildTgz,
     extractTgzToDir,
     nodeMajorSatisfiesFloor,
     pinnedEngineVersionFor,
+    pinnedEngineSha512For,
     nodeSqliteUpgradeHint,
     platformTargetKey,
     resetEngineBootstrapForTests,
@@ -64,6 +68,7 @@ import {
     setEngineBootstrapSpecForTests,
     setEngineMirrorsForTests,
     setPlatformKeyForTests,
+    setBundledSqliteRootForTests,
     setPrebuildMirrorsForTests,
     type BootstrapOutcome,
 } from "../src/storage/engine-bootstrap.ts";
@@ -217,6 +222,9 @@ function resetAllSeams(): void {
     setSqliteEnginesUnavailableForTests(false);
     setSqliteProbeOverridesForTests(null);
     clearSelfDownloadedEngineForTests();
+    clearBundledSqliteEngine();
+    setBundledSqliteRootForTests(null);
+    delete process.env.BILI_LAUNCHER_LANE;
     setEngineBootstrapSpecForTests(null);
     setEngineMirrorsForTests(null);
     setPrebuildMirrorsForTests(null);
@@ -247,6 +255,225 @@ async function withRegistry(base: string, fn: () => Promise<void>): Promise<void
 // ---------------------------------------------------------------------------
 // RESOLUTION ORDER (driver level)
 // ---------------------------------------------------------------------------
+
+test("win32-x64 dsh uses v13 napi10 bundle without ABI-bound metadata, builtin, host, or fetch", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-"));
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        setSqliteProbeOverridesForTests({ builtin: true, host: true });
+        const version = pinnedEngineVersionFor();
+        assert.ok(version, "this Node has a pinned engine");
+        const abi = process.versions.modules;
+        const dir = path.join(root, "runtime", "win32-x64", "sqlite", `better-sqlite3-${version}`, version === "13.0.3" ? "napi10" : `abi${abi}`);
+        fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+        fs.mkdirSync(path.join(dir, "prebuilds"), { recursive: true });
+        const files = { "package.json": JSON.stringify({ name: "better-sqlite3", version }), "lib/index.js": version === "12.9.0" ? FAKE_V12_LIB_INDEX : FAKE_LIB_INDEX, "prebuilds/win32-x64.node": "fake native bytes" };
+        for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), contents);
+        fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "better-sqlite3", version }));
+        fs.writeFileSync(path.join(dir, "integrity.json"), JSON.stringify({ version, ...(version === "13.0.3" ? { napi: 10 } : { abi }), target: "win32-x64", sha512: Object.fromEntries(Object.entries(files).map(([name, contents]) => [name, sha512B64(Buffer.from(contents))])) }));
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = (() => { throw new Error("network forbidden"); }) as typeof fetch;
+        try {
+            const result = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } });
+            assert.equal(result.status, "bundled", JSON.stringify(result));
+            assert.equal(result.detail, "better-sqlite3@13.0.3 N-API 10");
+            const opened = openSqliteDatabase(":memory:");
+            assert.equal(opened.source, "bundled");
+            opened.db.close();
+        } finally {
+            globalThis.fetch = prevFetch;
+        }
+    } finally {
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("win32-x64 dsh missing bundle fails closed without host fallback or network", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-missing-"));
+    const previousFetch = globalThis.fetch;
+    let fetches = 0;
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        setSqliteProbeOverridesForTests({ builtin: true, host: true });
+        globalThis.fetch = (() => { fetches++; throw new Error("network forbidden"); }) as typeof fetch;
+        const outcome = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } });
+        assert.equal(outcome.status, "failed");
+        assert.match(outcome.detail ?? "", /bundled win32-x64 DSH SQLite engine unavailable/);
+        assert.equal(fetches, 0);
+        assert.throws(() => openSqliteDatabase(":memory:"), /bundled win32-x64 DSH SQLite engine unavailable/);
+    } finally {
+        globalThis.fetch = previousFetch;
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("win32-x64 dsh v12 refuses ABI metadata mismatch before requiring bundled JS", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-abi-"));
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        const version = "12.9.0";
+        setEngineBootstrapSpecForTests({ version, sha512Base64: "unused", minNodeMajor: 20, prebuild: { sha512Base64ByAbi: { [process.versions.modules]: { "win32-x64": "unused" } } } });
+        const dir = path.join(root, "runtime", "win32-x64", "sqlite", `better-sqlite3-${version}`, `abi${process.versions.modules}`);
+        fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+        fs.mkdirSync(path.join(dir, "prebuilds"), { recursive: true });
+        const files = { "package.json": JSON.stringify({ name: "better-sqlite3", version }), "lib/index.js": "throw new Error('UNSAFE_REQUIRE')", "prebuilds/win32-x64.node": "fake native bytes" };
+        for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), value);
+        fs.writeFileSync(path.join(dir, "integrity.json"), JSON.stringify({ version, abi: "999", target: "win32-x64", sha512: Object.fromEntries(Object.entries(files).map(([name, value]) => [name, sha512B64(Buffer.from(value))])) }));
+        const outcome = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } });
+        assert.equal(outcome.status, "failed");
+        assert.match(outcome.detail ?? "", /version\/ABI\/target mismatch/);
+        assert.doesNotMatch(outcome.detail ?? "", /UNSAFE_REQUIRE/);
+        assert.throws(() => openSqliteDatabase(":memory:"), /bundled win32-x64 DSH SQLite engine unavailable/);
+    } finally {
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("win32-x64 dsh refuses tampered addon bytes before requiring bundled JS", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-hash-"));
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        const version = pinnedEngineVersionFor();
+        assert.ok(version);
+        const abi = process.versions.modules;
+        const dir = path.join(root, "runtime", "win32-x64", "sqlite", `better-sqlite3-${version}`, version === "13.0.3" ? "napi10" : `abi${abi}`);
+        fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+        fs.mkdirSync(path.join(dir, "prebuilds"), { recursive: true });
+        const files = { "package.json": JSON.stringify({ name: "better-sqlite3", version }), "lib/index.js": "throw new Error('UNSAFE_REQUIRE')", "prebuilds/win32-x64.node": "original native bytes" };
+        for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), value);
+        fs.writeFileSync(path.join(dir, "integrity.json"), JSON.stringify({ version, ...(version === "13.0.3" ? { napi: 10 } : { abi }), target: "win32-x64", sha512: Object.fromEntries(Object.entries(files).map(([name, value]) => [name, sha512B64(Buffer.from(value))])) }));
+        fs.writeFileSync(path.join(dir, "prebuilds", "win32-x64.node"), "tampered native bytes");
+        const outcome = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } });
+        assert.equal(outcome.status, "failed");
+        assert.match(outcome.detail ?? "", /sha512 mismatch: prebuilds\/win32-x64\.node/);
+        assert.doesNotMatch(outcome.detail ?? "", /UNSAFE_REQUIRE/);
+    } finally {
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("non-dsh or non-win32-x64 retains builtin preference", async () => {
+    try {
+        resetAllSeams();
+        setSqliteProbeOverridesForTests({ builtin: true, host: true });
+        process.env.BILI_LAUNCHER_LANE = "pi";
+        setPlatformKeyForTests("win32-x64");
+        assert.equal((await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "pi" } })).status, "not-needed");
+        const a = openSqliteDatabase(":memory:");
+        assert.equal(a.source, "builtin");
+        a.db.close();
+        setPreferredSqliteEngineForTests(null);
+        setPlatformKeyForTests("linux-x64");
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        const b = openSqliteDatabase(":memory:");
+        assert.equal(b.source, "builtin");
+        b.db.close();
+    } finally {
+        resetAllSeams();
+    }
+});
+
+test("bundled SQLite package root resolves source, flat dist/index.js, and nested dist/agent entry", () => {
+    try {
+        resetAllSeams();
+        const root = path.resolve(import.meta.dirname, "..");
+        for (const entry of ["src/storage/engine-bootstrap.ts", "dist/index.js", "dist/agent/dsh-native.js"]) {
+            assert.equal(bundledSqlitePackageRoot(pathToFileURL(path.join(root, entry)).href), root, entry);
+        }
+    } finally {
+        resetAllSeams();
+    }
+});
+
+test("leaving the win32-x64 dsh lane cannot reuse the bundled cached engine", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-lane-"));
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        const version = pinnedEngineVersionFor();
+        assert.ok(version);
+        const abi = process.versions.modules;
+        const dir = path.join(root, "runtime", "win32-x64", "sqlite", `better-sqlite3-${version}`, version === "13.0.3" ? "napi10" : `abi${abi}`);
+        fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+        fs.mkdirSync(path.join(dir, "prebuilds"), { recursive: true });
+        const files = { "package.json": JSON.stringify({ name: "better-sqlite3", version }), "lib/index.js": version === "12.9.0" ? FAKE_V12_LIB_INDEX : FAKE_LIB_INDEX, "prebuilds/win32-x64.node": "fake native bytes" };
+        for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), value);
+        fs.writeFileSync(path.join(dir, "integrity.json"), JSON.stringify({ version, ...(version === "13.0.3" ? { napi: 10 } : { abi }), target: "win32-x64", sha512: Object.fromEntries(Object.entries(files).map(([name, value]) => [name, sha512B64(Buffer.from(value))])) }));
+        assert.equal((await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } })).status, "bundled");
+        const first = openSqliteDatabase(":memory:");
+        assert.equal(first.source, "bundled");
+        first.db.close();
+        process.env.BILI_LAUNCHER_LANE = "pi";
+        setSqliteProbeOverridesForTests({ builtin: true, host: true });
+        const second = openSqliteDatabase(":memory:");
+        assert.equal(second.source, "builtin");
+        second.db.close();
+    } finally {
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("win32-x64 dsh drops a previously registered bundle if later verification fails", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-package-sqlite-reverify-"));
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setBundledSqliteRootForTests(root);
+        const version = pinnedEngineVersionFor();
+        assert.ok(version);
+        const abi = process.versions.modules;
+        const dir = path.join(root, "runtime", "win32-x64", "sqlite", `better-sqlite3-${version}`, version === "13.0.3" ? "napi10" : `abi${abi}`);
+        fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+        fs.mkdirSync(path.join(dir, "prebuilds"), { recursive: true });
+        const files = { "package.json": JSON.stringify({ name: "better-sqlite3", version }), "lib/index.js": version === "12.9.0" ? FAKE_V12_LIB_INDEX : FAKE_LIB_INDEX, "prebuilds/win32-x64.node": "fake native bytes" };
+        for (const [name, value] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), value);
+        fs.writeFileSync(path.join(dir, "integrity.json"), JSON.stringify({ version, ...(version === "13.0.3" ? { napi: 10 } : { abi }), target: "win32-x64", sha512: Object.fromEntries(Object.entries(files).map(([name, value]) => [name, sha512B64(Buffer.from(value))])) }));
+        assert.equal((await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } })).status, "bundled");
+        const first = openSqliteDatabase(":memory:");
+        assert.equal(first.source, "bundled");
+        first.db.close();
+        fs.rmSync(path.join(dir, "integrity.json"));
+        resetEngineBootstrapForTests();
+        const second = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_LAUNCHER_LANE: "dsh" } });
+        assert.equal(second.status, "failed");
+        assert.throws(() => openSqliteDatabase(":memory:"), /bundled win32-x64 DSH SQLite engine unavailable/);
+    } finally {
+        resetAllSeams();
+        rmrf(root);
+    }
+});
+
+test("win32-x64 dsh cannot bypass the bundled engine with an explicit builtin request", () => {
+    try {
+        resetAllSeams();
+        process.env.BILI_LAUNCHER_LANE = "dsh";
+        setPlatformKeyForTests("win32-x64");
+        setSqliteProbeOverridesForTests({ builtin: true, host: true });
+        assert.throws(() => openSqliteDatabase(":memory:", "node:sqlite"), /bundled win32-x64 DSH SQLite engine unavailable/);
+    } finally {
+        resetAllSeams();
+    }
+});
 
 test("engine resolution: builtin node:sqlite wins when present (default order, #2833)", () => {
     try {
@@ -1276,6 +1503,10 @@ test("bootstrap: a self-contained artifact never touches the binary mirror (#389
 // of trusting the package's `engines.node` major alone. Node 22.0-22.12 is
 // exactly that trap: `>= 22` is satisfied, N-API is still 9.
 // ---------------------------------------------------------------------------
+
+test("pinned v13 npm archive digest matches the registry artifact", () => {
+    assert.equal(pinnedEngineSha512For("22.14.0", "127", "10"), "RbOBxmLBG8uvFUc15X9+9SFemKcQ0WBuISBVkpuiaUB2qblC8UWlHEjdWVoZ8AdhSwmoEgsiXKfopX0CQxaACQ==");
+});
 
 test("pinnedEngineVersionFor: every Node band picks a loadable artifact (#3894)", () => {
     assert.equal(pinnedEngineVersionFor("20.19.5", "115", "9"), "12.9.0", "Node 20 -> the ABI 115 JS-only lane");

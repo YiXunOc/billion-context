@@ -361,7 +361,7 @@ function openBunSqlite(path: string): SqliteDatabase {
     };
 }
 
-export type SqliteEngineSource = "builtin" | "host" | "self-downloaded";
+export type SqliteEngineSource = "builtin" | "host" | "self-downloaded" | "bundled";
 
 interface ResolvedEngine {
     readonly name: SqliteEngineName;
@@ -431,6 +431,28 @@ export function clearSelfDownloadedEngineForTests(): void {
     selfDownloadedLoader = null;
 }
 
+let bundledLoader: (() => BetterSqlite3Ctor) | null = null;
+let bundledPlatformKeyForTests: string | null = null;
+
+export function setBundledSqlitePlatformKeyForTests(key: string | null): void {
+    bundledPlatformKeyForTests = key;
+    cachedEngine = null;
+}
+
+export function registerBundledSqliteEngine(loader: () => BetterSqlite3Ctor): void {
+    bundledLoader = loader;
+    cachedEngine = null;
+}
+
+export function clearBundledSqliteEngine(): void {
+    bundledLoader = null;
+    cachedEngine = null;
+}
+
+function bundledDshLane(): boolean {
+    return process.env.BILI_LAUNCHER_LANE === "dsh" && (bundledPlatformKeyForTests ?? `${process.platform}-${process.arch}`) === "win32-x64";
+}
+
 let cachedEngine: ResolvedEngine | null = null;
 
 /** #5108: the last successfully resolved engine (null until resolution
@@ -442,6 +464,11 @@ export function resolvedSqliteEngineInfo(): ResolvedEngine | null {
 }
 
 function detectEngine(): ResolvedEngine {
+    if (bundledDshLane()) {
+        if (!bundledLoader) throw new SqliteDriverError("bundled win32-x64 DSH SQLite engine unavailable", "better-sqlite3");
+        return (cachedEngine = { name: "better-sqlite3", source: "bundled" });
+    }
+    if (cachedEngine?.source === "bundled") cachedEngine = null;
     if (cachedEngine) return cachedEngine;
     if (probeBunSqlite()) cachedEngine = { name: "bun:sqlite", source: "builtin" };
     else if (probeBuiltinSqlite()) cachedEngine = { name: "node:sqlite", source: "builtin" };
@@ -474,7 +501,7 @@ export function openSqliteDatabase(path: string, engine?: SqliteEngineName): Ope
     if (enginesUnavailableForTests) {
         throw new SqliteDriverError("no SQLite engine available", "node:sqlite");
     }
-    const resolved = engine ? { name: engine, source: (engine === "node:sqlite" || engine === "bun:sqlite" ? "builtin" : "host") as SqliteEngineSource } : detectEngine();
+    const resolved = bundledDshLane() ? detectEngine() : engine ? { name: engine, source: (engine === "node:sqlite" || engine === "bun:sqlite" ? "builtin" : "host") as SqliteEngineSource } : detectEngine();
     if (resolved.name === "bun:sqlite") {
         try {
             return { db: openBunSqlite(path), engine: resolved.name, source: resolved.source };
@@ -484,7 +511,7 @@ export function openSqliteDatabase(path: string, engine?: SqliteEngineName): Ope
     }
     if (resolved.name === "better-sqlite3") {
         try {
-            const ctor = resolved.source === "self-downloaded" ? selfDownloadedLoader!() : loadHostBetterSqlite3();
+            const ctor = resolved.source === "bundled" ? bundledLoader!() : resolved.source === "self-downloaded" ? selfDownloadedLoader!() : loadHostBetterSqlite3();
             return { db: wrapBetterSqlite3(new ctor(path)), engine: resolved.name, source: resolved.source };
         } catch (err) {
             throw new SqliteDriverError(String(err), resolved.name);

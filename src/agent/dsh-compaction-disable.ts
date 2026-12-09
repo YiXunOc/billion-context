@@ -238,9 +238,11 @@ const PRESET_REGISTER_WRAP_MARK = Symbol.for("bili.dshPresetRegisterWrapped");
 type PresetRegistry = { register?: (definition: unknown) => Promise<unknown> } & Record<string, unknown>;
 
 function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefined {
-    if (ctx.agentPresets !== undefined) return ctx.agentPresets;
-    if (typeof ctx.get !== "function") return undefined;
-    const candidate = ctx.get("agentPresets");
+    // Cordis context proxies throw on ctx.agentPresets unless the fiber injects it.
+    // This service is optional: use the reflection API before probing mock/plain hosts.
+    const candidate = typeof ctx.reflect?.get === "function"
+        ? ctx.reflect.get("agentPresets")
+        : ctx.agentPresets ?? ctx.get?.("agentPresets");
     return candidate === null || typeof candidate !== "object" ? undefined : candidate as PresetRegistry;
 }
 
@@ -281,7 +283,7 @@ export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
 
 export type CompactionDisableHost = {
     on?: (event: string, listener: (raw: unknown, next: () => unknown) => unknown, options?: { global?: boolean }) => void;
-    reflect?: { provide?: (name: string, value: unknown) => void } | undefined;
+    reflect?: { provide?: (name: string, value: unknown) => void; get?: (name: string) => unknown } | undefined;
     // #7190: dsh's preset registry (service 'agentPresets') — present only on
     // profiles that ship it; optional like every other host surface here.
     agentPresets?: PresetRegistry | undefined;

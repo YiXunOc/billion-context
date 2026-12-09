@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Context } from "@deepseek-ai/cordis";
+import { apply as applyGate } from "../src/agent/dsh-compaction-gate.ts";
 import {
     _resetDshCompactionGateTelemetryForTest,
     _resetDshCompactionVerdictForTest,
@@ -21,6 +23,39 @@ import {
 // EAGER-activates the definition through an in-memory PresetTree whose commit()
 // is empty (mount.ts) — the nested rows never pass the loader's internal/config
 // waterfall.
+
+test("gate activates in a real Cordis fiber without injecting optional agentPresets", async () => {
+    const ctx = new Context();
+    try {
+        const fiber = await ctx.plugin({ name: "bili-compaction-gate-test", inject: [], apply: applyGate as never });
+        assert.equal(fiber.state, 2, "the gate must reach Cordis ACTIVE without injecting optional agentPresets");
+        await fiber.dispose();
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("gate wraps an optional preset registry in a real Cordis fiber without injecting it", async () => {
+    const ctx = new Context();
+    const seen: unknown[] = [];
+    const registry = { register: async (definition: unknown) => { seen.push(definition); return definition; } };
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    try {
+        const provider = await ctx.plugin({ apply(owner) { owner.provide("agentPresets", registry); } });
+        const gate = await ctx.plugin({ name: "bili-compaction-gate-test", inject: [], apply: applyGate as never });
+        assert.equal(gate.state, 2);
+        declareDshCompactionActive();
+        await registry.register(presetDefinition([{ name: BASIC }]));
+        assert.equal(((seen[0] as { plugins: Array<{ disabled?: boolean }> }).plugins[0]).disabled, true);
+        await gate.dispose();
+        await provider.dispose();
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
 
 const BASIC = "@deepseek-ai/dsh-compaction-basic";
 const COMPACT = "@deepseek-ai/dsh-command-compact";

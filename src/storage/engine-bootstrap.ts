@@ -47,15 +47,16 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, lstatSync } from "node:fs";
 import { promises as fsp } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { log as loggerLog } from "../logger.js";
 import { cacheDir } from "../paths.js";
 
-import { isBunRuntime, probeBuiltinSqlite, probeBunSqlite, probeHostBetterSqlite3, registerSelfDownloadedBetterSqlite3, type BetterSqlite3Ctor } from "./driver.js";
+import { isBunRuntime, probeBuiltinSqlite, probeBunSqlite, probeHostBetterSqlite3, registerSelfDownloadedBetterSqlite3, registerBundledSqliteEngine, clearBundledSqliteEngine, setBundledSqlitePlatformKeyForTests, type BetterSqlite3Ctor } from "./driver.js";
 import { fileStorageAutoDownload, fileStorageUnified, resolveStorageMode, resolveSqliteAutoDownload, updateRegistryBase } from "../knobs.js";
 import { normalizeRegistryBase } from "../update.js";
 import { proxyDispatcher } from "../upstream-proxy.js";
@@ -93,7 +94,7 @@ interface EngineBootstrapSpec {
 const ENGINE_SPECS: readonly EngineBootstrapSpec[] = Object.freeze([
     {
         version: "13.0.3",
-        sha512Base64: "RbOBxmLBG8uvFUc15X9+9SFemKcQ0WBuISBVkpuiaUB2qblC8UWlHEjdVVoZ8AdhSwmoEgsiXKfopX0CQxaACQ==",
+        sha512Base64: "RbOBxmLBG8uvFUc15X9+9SFemKcQ0WBuISBVkpuiaUB2qblC8UWlHEjdWVoZ8AdhSwmoEgsiXKfopX0CQxaACQ==",
         minNodeMajor: 22,
         minNapiVersion: 10,
     },
@@ -146,6 +147,7 @@ export const COOLDOWN_MS = 6 * 60 * 60 * 1000;
 type BootstrapStatus =
     | "not-needed"
     | "cache-hit"
+    | "bundled"
     | "downloaded"
     | "disabled"
     | "unsupported-platform"
@@ -170,6 +172,7 @@ export function setEngineBootstrapSpecForTests(spec: EngineBootstrapSpec | null)
 /** Test seam: force the platform/arch key (null = real process identity). */
 export function setPlatformKeyForTests(key: string | null): void {
     platformOverride = key;
+    setBundledSqlitePlatformKeyForTests(key);
 }
 
 /** Test seam: drop the process-dedup promise so the next call re-runs. */
@@ -226,6 +229,82 @@ function pinnedSpecForThisNode(): EngineBootstrapSpec | null {
  *  that passes v13's major floor but predates N-API 10 — without downloads. */
 export function pinnedEngineVersionFor(nodeVersion: string = process.versions.node, nodeAbi: string = process.versions.modules, napiVersion: string = process.versions.napi ?? ""): string | null {
     return ENGINE_SPECS.find((s) => specUnusableReason(s, nodeVersion, nodeAbi, napiVersion) === null)?.version ?? null;
+}
+
+/** Test seam: inspect the selected archive pin without downloading it. */
+export function pinnedEngineSha512For(nodeVersion: string, nodeAbi: string, napiVersion: string): string | null {
+    return ENGINE_SPECS.find((s) => specUnusableReason(s, nodeVersion, nodeAbi, napiVersion) === null)?.sha512Base64 ?? null;
+}
+
+let bundledRootForTests: string | null = null;
+
+export function setBundledSqliteRootForTests(root: string | null): void {
+    bundledRootForTests = root;
+}
+
+export function bundledSqlitePackageRoot(fromUrl: string = import.meta.url): string {
+    if (bundledRootForTests) return bundledRootForTests;
+    const here = path.dirname(fileURLToPath(fromUrl));
+    // tsup inlines this module into dist/index.js (or dist/agent/*.js),
+    // whereas tsx evaluates src/storage/engine-bootstrap.ts directly.
+    const candidates = [path.resolve(here, ".."), path.resolve(here, "../..")];
+    for (const root of candidates) {
+        try {
+            if ((JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { name?: string }).name === "billion-context") return root;
+        } catch { /* try next candidate */ }
+    }
+    throw new Error("billion-context package root not found beside bundled entry");
+}
+
+function verifyBundledTree(dir: string, spec: EngineBootstrapSpec, abi: string): void {
+    const manifest = JSON.parse(readFileSync(path.join(dir, "integrity.json"), "utf8")) as {
+        version?: unknown; abi?: unknown; napi?: unknown; target?: unknown; sha512?: unknown;
+    };
+    if (manifest.version !== spec.version || manifest.target !== "win32-x64" ||
+        (spec.prebuild ? manifest.abi !== abi || manifest.napi !== undefined : manifest.napi !== 10 || manifest.abi !== undefined)) {
+        throw new Error(spec.prebuild
+            ? `bundled SQLite metadata version/ABI/target mismatch (expected ${spec.version}, ABI ${abi}, win32-x64)`
+            : `bundled SQLite metadata version/N-API/target mismatch (expected ${spec.version}, N-API 10, win32-x64)`);
+    }
+    if (!manifest.sha512 || typeof manifest.sha512 !== "object" || Array.isArray(manifest.sha512)) throw new Error("bundled SQLite hash manifest missing");
+    const hashes = manifest.sha512 as Record<string, unknown>;
+    const required = ["package.json", "lib/index.js", "prebuilds/win32-x64.node"];
+    for (const rel of required) if (typeof hashes[rel] !== "string") throw new Error(`bundled SQLite hash missing: ${rel}`);
+    const actual: string[] = [];
+    function visit(base: string, rel = ""): void {
+        for (const entry of readdirSync(base)) {
+            const name = rel ? `${rel}/${entry}` : entry;
+            const file = path.join(base, entry);
+            const stat = lstatSync(file);
+            if (stat.isDirectory()) visit(file, name);
+            else if (stat.isFile()) actual.push(name);
+            else throw new Error(`bundled SQLite unexpected file type: ${name}`);
+        }
+    }
+    visit(dir);
+    const listed = Object.keys(hashes);
+    if (listed.length !== actual.length - 1 || actual.some((name) => name !== "integrity.json" && !listed.includes(name))) {
+        throw new Error("bundled SQLite file inventory mismatch");
+    }
+    for (const rel of listed) {
+        const digest = hashes[rel];
+        if (typeof digest !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(digest)) throw new Error(`bundled SQLite invalid sha512: ${rel}`);
+        const found = createHash("sha512").update(readFileSync(path.join(dir, rel))).digest("base64");
+        if (digest !== found) throw new Error(`bundled SQLite sha512 mismatch: ${rel}`);
+    }
+    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")) as { name?: string; version?: string };
+    if (pkg.name !== "better-sqlite3" || pkg.version !== spec.version) throw new Error("bundled SQLite package version mismatch");
+}
+
+function registerBundledSqlite(spec: EngineBootstrapSpec, abi: string): void {
+    const dir = path.join(bundledSqlitePackageRoot(), "runtime", "win32-x64", "sqlite", `better-sqlite3-${spec.version}`, spec.prebuild ? `abi${abi}` : "napi10");
+    verifyBundledTree(dir, spec, abi);
+    const r = createRequire(path.join(dir, "package.json"));
+    const mod = r("./lib/index.js") as unknown as BetterSqlite3Ctor;
+    const addonPath = path.join(dir, "prebuilds", "win32-x64.node");
+    // v13 resolves its own prebuild relative to the packaged JS; v12 requires
+    // explicit nativeBinding to bypass the host's bindings resolver.
+    registerBundledSqliteEngine(() => spec.prebuild ? withNativeBinding(mod as unknown as BetterSqlite3CtorWithBinding, addonPath) : mod);
 }
 
 /** Honest "nothing fits" text: names the running Node/ABI and every pinned
@@ -346,6 +425,20 @@ async function runBootstrap(opts: EnsureSqliteEngineOptions): Promise<BootstrapO
     const env = opts.env ?? process.env;
     if (resolveStorageMode(env, fileStorageUnified()) === "legacy") {
         return { status: "not-needed", detail: "unified storage disabled" };
+    }
+    if (env.BILI_LAUNCHER_LANE === "dsh" && (platformOverride ?? platformTargetKey()) === "win32-x64") {
+        clearBundledSqliteEngine();
+        const spec = specOverride ?? pinnedSpecForThisNode();
+        const unusable = spec ? specUnusableReason(spec) : unsupportedNodeDetail();
+        if (unusable) return { status: "unsupported-node", detail: unusable };
+        try {
+            registerBundledSqlite(spec!, process.versions.modules);
+            return { status: "bundled", detail: `better-sqlite3@${spec!.version} ${spec!.prebuild ? `ABI ${process.versions.modules}` : "N-API 10"}` };
+        } catch (err) {
+            const detail = `bundled win32-x64 DSH SQLite engine unavailable: ${err instanceof Error ? err.message : String(err)}`;
+            loggerLog("warn", `[storage] ${detail}`);
+            return { status: "failed", detail };
+        }
     }
     // Under bun the builtin engine is bun:sqlite (driver.ts step 0): node:sqlite
     // does not exist there, and a better-sqlite3 N-API prebuild cannot be loaded

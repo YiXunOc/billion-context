@@ -55,6 +55,7 @@ import { logHostEvent } from "./host-log.js";
 import * as pfChannel from "./pf-channel.js";
 import { DSH_BUILD_CHECK, emitNewerClientBuildNote, isDshGoHost, walkUpNodeModuleVersion } from "./client-build-note.js";
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } from "../launcher.js";
+import { resolveDshNodeRuntime } from "./dsh-node-runtime.js";
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
@@ -705,13 +706,34 @@ export function persistClientEvent(msg: string): void {
     logHostEvent("warn", "[dsh-client]", msg);
 }
 
+// Narrow test boundary: substitute platform, artifact location, version probe
+// and proxy starter; real bootstrap/recovery logic remains exercised.
+let bootstrapDepsForTest: {
+    platform?: NodeJS.Platform;
+    scriptPath?: string;
+    probeVersion?: (exe: string) => string | undefined;
+    expectedSha256?: string;
+    ensureProxyRunning?: typeof ensureProxyRunning;
+} | undefined;
+
+export function _setBootstrapDepsForTest(deps?: typeof bootstrapDepsForTest): void {
+    bootstrapDepsForTest = deps;
+}
+
+export function _bootstrapForTest(): Promise<string | undefined> {
+    return bootstrap();
+}
+
 async function bootstrap(): Promise<string | undefined> {
     // #3616: superseded flights must not bind the newer world's origin plane.
     const gen = originGen;
     try {
-        const handle = await ensureProxyRunning(
+        const scriptPath = bootstrapDepsForTest?.scriptPath ?? nativeProxyScriptPath();
+        const nodeRuntime = resolveDshNodeRuntime(scriptPath, process.env, bootstrapDepsForTest?.platform ?? process.platform,
+            { probeVersion: bootstrapDepsForTest?.probeVersion, expectedSha256: bootstrapDepsForTest?.expectedSha256 });
+        const handle = await (bootstrapDepsForTest?.ensureProxyRunning ?? ensureProxyRunning)(
             { host: LAUNCHER_DEFAULT_HOST, port: 0, passthrough: false, debug: false, lane: "dsh" },
-            { scriptPath: nativeProxyScriptPath() },
+            { scriptPath, ...(nodeRuntime === undefined ? {} : { nodeRuntime }) },
         );
         if (gen !== originGen) return handle.origin;
         state.origin = handle.origin;

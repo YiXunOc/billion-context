@@ -1,0 +1,23 @@
+{
+  "version": "12.9.0",
+  "target": "win32-x64",
+  "abi": "115",
+  "sha512": {
+    "LICENSE": "q3bhOlNdOX3djjPK85/MnL3Itjy4xd5w5N8yjUqF0Zl4sdoKUr15Wi63eol6wu3oqi5l0XvyhuHsz82My//NTQ==",
+    "lib/database.js": "0twxDS5KSRkDmI7YgijTXpaI5IybYYDHl/tY+E0RBXJKs5M63pK+DnPIon+28wZESb/gDPodySkZrVOoGvJoDg==",
+    "lib/index.js": "1PMrpxL/Fei2oWNO7giQV6RxYxi5DpMrlaHBzTCUW6cI5+clMW/IJBB2N9LpeipkGTroHAo9JIRlH1ISK6zpnw==",
+    "lib/methods/aggregate.js": "UFFqLSJlUT3X7nJ8+c8h0RhgGg7iud5hERxvX9iTORXzAp7292T3gDz1Q4clxgFwAtf1jMNpiNl8wb24Bd1CwQ==",
+    "lib/methods/backup.js": "SV7P/a28jJuy6Ib596k2aPpbIZKgunmn4anTwmQOBSDjny0sbzomtVxy/4gr/0PtZDnArXx2IkYebMrx7o8Rmg==",
+    "lib/methods/function.js": "fWWkvFv1ybl9zgIc24yIjPl1rSRhOxKyOdseA6mN2on697GyBMkG9t3lQ50iQU2bRBBVTQHuqPwSEoftiCH5oA==",
+    "lib/methods/inspect.js": "m/bTbbwB260R1dAcC2YmIL9sDOvYXABliC6OxX4zBLxNMBrdJb9X6kJaJw86zmpE/LlY3Mi/mT9BHrgaU2mt+g==",
+    "lib/methods/pragma.js": "Mr34hm0cTj24ospl3ywb0NM8Bk1MxSbiZFh8v5wJunuXyK3EMKncAZ2YY+DpC0MYRC/7XNCODeUs3U8IG1FQtQ==",
+    "lib/methods/serialize.js": "igrZcytaB4Zu7nQrLohOUhER8hOvmuOevZL6Ap2I8IfEP4gmZy0frFxXHRSyhPIK4l4SqkBYp4gdb9XpPAsKDA==",
+    "lib/methods/table.js": "9DMNiBrnbUEIPTup0AVml6vWNGOKmVGk6+QET7eezv9NoDTSLZuirUzRogj7DsHEeFXaeB2cnavDSXn29/nv8w==",
+    "lib/methods/transaction.js": "1b467XSpyalIr79vA8GeIextWob18nfehdnXN0E2+rTPaLyhpudS5dQbprSMAFd8om66yr1b7FFJHaKK/7NxnQ==",
+    "lib/methods/wrappers.js": "K2ZEQE/qJxF7dPkEvGCPpC4247EA9RAQOU75F998SPQK8BjlsGJD0x18y6WrBcsyVBVm55d130guCaEHUk0JHQ==",
+    "lib/sqlite-error.js": "W7/OY1qhsQsw8XA+3tQlYiRQBwXjsUx8781SKtcDWW0V1s/ueRTdcHAIJ6/QGlDWG+8ZVNKbh4i/Y0f5bpzY1A==",
+    "lib/util.js": "wYGyX1uZGCYVkSWk96+OwPinu866Z0Eh8UT0ASlWcBNtqmRZjU4PSMuOooSQAKyOf1mIEiD2owpJBc6TCduAZw==",
+    "package.json": "3AXHvDRkGtdTotA9AmbIzE735KaJom9NhMuRvV04UYfxH9QBPk2ryGtwz0efCPlDckhpv6uwTFzGzPrXnBlGkQ==",
+    "prebuilds/win32-x64.node": "smOGAvsiVVbor9375QQqJIGODXGOPCaXbsDy6AHAeBmfvHCxXESbl8YqHqx2TtT7A9hur82V59u1wPfg7nK0Xg=="
+  }
+}

@@ -658,6 +658,10 @@ export function parseArgs(argv: string[]): Parsed {
     return { command, client, clientArgs, mitmDomains, overrides, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
 }
 
+export function isOfflineDshProxyChild(platform: string, arch: string, lane: string | undefined): boolean {
+    return platform === "win32" && arch === "x64" && lane === "dsh";
+}
+
 export async function main(): Promise<void> {
     const { command, client, clientArgs, mitmDomains, overrides, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
@@ -669,6 +673,13 @@ export async function main(): Promise<void> {
         if (configErr) {
             console.error(configErr);
             process.exit(2);
+        }
+    }
+    if (command === "update" || command === "doctor" || (command === "plugin" && pluginAction === "update")) {
+        if (isOfflineDshProxyChild(process.platform, process.arch, process.env.BILI_LAUNCHER_LANE)) {
+            console.error("bili: update checks are disabled in the offline Windows x64 DSH proxy child");
+            process.exitCode = 2;
+            return;
         }
     }
     if (command === "help") {
@@ -939,6 +950,8 @@ export async function main(): Promise<void> {
         throw err;
     }
 
+    const offlineDsh = isOfflineDshProxyChild(process.platform, process.arch, process.env.BILI_LAUNCHER_LANE);
+
     // #3754: config-file edits don't hot-reload — this process holds whatever
     // loadOptions() resolved at startup until restart. Log the effective
     // update-lane values once so an operator can verify what actually took
@@ -986,13 +999,13 @@ export async function main(): Promise<void> {
         };
     // The manual channel is independent of the auto channel: installs whose
     // auto-update is off still need the panel's 立即检查/升级 buttons to work.
-    if (opts.autoUpdate) {
+    if (opts.autoUpdate && !offlineDsh) {
         startAutoUpdate(updateOpts);
     }
-    registerUpdateActions(updateOpts);
+    if (!offlineDsh) registerUpdateActions(updateOpts);
     // #1481: the advisory watcher runs independently of autoUpdate — its whole
     // point is to reach installs whose auto-update is off.
-    if (opts.advisoryCheck) {
+    if (opts.advisoryCheck && !offlineDsh) {
         startAdvisoryWatcher({
             packageName: PACKAGE_NAME,
             currentVersion: VERSION,
@@ -1016,7 +1029,7 @@ export async function main(): Promise<void> {
     // cache only (never installs, never restarts). Runs independently of
     // autoUpdate for the same reason as the advisory watcher: installs with
     // auto-update off still deserve to learn when a critical-tier fix exists.
-    if (opts.releaseNotesCheck) {
+    if (opts.releaseNotesCheck && !offlineDsh) {
         startReleaseNotesWatcher({
             packageName: PACKAGE_NAME,
             currentVersion: VERSION,
@@ -1026,7 +1039,7 @@ export async function main(): Promise<void> {
     }
     // #5548 P3: remote announcements feed (display-only, like release notes)
     // — independent of autoUpdate for the same reason as the other watchers.
-    startRemoteNoticesWatcher({
+    if (!offlineDsh) startRemoteNoticesWatcher({
         remoteAnnouncementsUrl: opts.remoteAnnouncementsUrl,
         resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
     });
